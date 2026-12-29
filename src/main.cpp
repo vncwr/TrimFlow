@@ -113,6 +113,8 @@ struct PassReport {
     std::map<std::wstring, AppSummary> apps;
     SIZE_T totalSavedBytes = 0;
     bool fullscreenGameDetected = false;
+    std::vector<DWORD> trimmedPids;
+    std::vector<DWORD> protectedPids;
 };
 
 HINSTANCE g_inst = nullptr;
@@ -342,6 +344,63 @@ struct SampledProc {
     SIZE_T wsBefore = 0;
 };
 
+// ---- Optional --log file logger (off by default: no file I/O unless --log is passed) ----------
+
+std::wstring g_logPath;  // empty = logging disabled
+SRWLOCK g_logLock = SRWLOCK_INIT;
+
+std::wstring DefaultLogPath() {
+    wchar_t base[MAX_PATH] = {};
+    DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) return L"trimflow.log";
+    std::wstring dir = std::wstring(base) + L"\\TrimFlow";
+    CreateDirectoryW(dir.c_str(), nullptr);
+    return dir + L"\\trimflow.log";
+}
+
+void LogLine(const std::wstring& text) {
+    if (g_logPath.empty()) return;
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    wchar_t stamp[40];
+    swprintf(stamp, 40, L"%04d-%02d-%02dT%02d:%02d:%02d ",
+             st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    std::wstring line = std::wstring(stamp) + text + L"\n";
+
+    int n = WideCharToMultiByte(CP_UTF8, 0, line.data(), (int)line.size(), nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return;
+    std::string utf8(n, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, line.data(), (int)line.size(), utf8.data(), n, nullptr, nullptr);
+
+    AcquireSRWLockExclusive(&g_logLock);
+    HANDLE f = CreateFileW(g_logPath.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ, nullptr,
+                           OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f != INVALID_HANDLE_VALUE) {
+        DWORD w = 0;
+        WriteFile(f, utf8.data(), (DWORD)utf8.size(), &w, nullptr);
+        CloseHandle(f);
+    }
+    ReleaseSRWLockExclusive(&g_logLock);
+}
+
+std::wstring JoinPids(const std::vector<DWORD>& v) {
+    if (v.empty()) return L"-";
+    std::wstring s;
+    for (size_t i = 0; i < v.size(); i++) {
+        if (i) s += L",";
+        s += std::to_wstring(v[i]);
+    }
+    return s;
+}
+
+void LogSweep(const PassReport& rep) {
+    if (g_logPath.empty()) return;
+    wchar_t head[96];
+    swprintf(head, 96, L"sweep reclaimed_mb=%.1f ", rep.totalSavedBytes / (1024.0 * 1024.0));
+    LogLine(std::wstring(head) + L"trimmed_pids=" + JoinPids(rep.trimmedPids) +
+            L" protected_pids=" + JoinPids(rep.protectedPids));
+}
+
 PassReport RunOptimizationPass(bool statusOnly, bool forceTrimVisible, bool diagnose = false) {
     PassReport rep;
     WindowEnumerationState winState = InspectWindows();
@@ -520,6 +579,7 @@ PassReport RunOptimizationPass(bool statusOnly, bool forceTrimVisible, bool diag
         ProcHistory& hist = g_procHistory[sp.pid];
         if (protectedProc) {
             a.activeProcs++;
+            rep.protectedPids.push_back(sp.pid);
             if (hist.throttled) {
                 SetProcessThrottleState(h, false);
                 hist.throttled = false;
@@ -538,6 +598,7 @@ PassReport RunOptimizationPass(bool statusOnly, bool forceTrimVisible, bool diag
                 K32EmptyWorkingSet(h);
                 hist.lastTrimTick = nowTick;
                 a.trimmedProcs++;
+                rep.trimmedPids.push_back(sp.pid);
             }
         }
         CloseHandle(h);
@@ -570,6 +631,10 @@ PassReport RunOptimizationPass(bool statusOnly, bool forceTrimVisible, bool diag
 // Instant un-throttle of the entire process group when the user switches to or restores a window
 void PromoteProcessTreeImmediate(DWORD fgPid) {
     if (!fgPid) return;
+    LARGE_INTEGER t0, freq;
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&t0);
+    bool promoted = false;
     HANDLE hFg = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, fgPid);
     std::wstring fgName;
     if (hFg) {
@@ -590,8 +655,16 @@ void PromoteProcessTreeImmediate(DWORD fgPid) {
             CloseHandle(h);
         }
         it->second.throttled = false;
+        promoted = true;
     }
     ReleaseSRWLockExclusive(&g_histLock);
+    if (promoted && !g_logPath.empty()) {
+        LARGE_INTEGER t1;
+        QueryPerformanceCounter(&t1);
+        long long us = (t1.QuadPart - t0.QuadPart) * 1000000LL / freq.QuadPart;
+        LogLine(L"promote app=" + fgName + L" promoted_pids=" + std::to_wstring(fgPid) +
+                L" latency_us=" + std::to_wstring(us));
+    }
 }
 
 void CALLBACK WinEventProc(HWINEVENTHOOK, DWORD event, HWND hwnd, LONG idObject, LONG, DWORD, DWORD) {
@@ -917,6 +990,7 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             auto* rep = reinterpret_cast<PassReport*>(lp);
             g_lastReport = *rep;
             double passSavedMB = rep->totalSavedBytes / (1024.0 * 1024.0);
+            LogSweep(*rep);
             g_sessionSavedMB += passSavedMB;
             int appCount = (int)rep->apps.size();
             delete rep;
@@ -1088,6 +1162,20 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
     g_multiProcOnly  = LoadBool(L"MultiProcOnly", false);
     g_intervalSec    = std::clamp(LoadDword(L"IntervalSec", 30), (DWORD)15, (DWORD)60);
     LoadExcluded();
+        {
+        int argc = 0;
+        LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+        if (argv) {
+            for (int i = 1; i < argc; i++) {
+                if (wcscmp(argv[i], L"--log") != 0) continue;
+                if (i + 1 < argc && wcsncmp(argv[i + 1], L"--", 2) != 0)
+                    g_logPath = argv[i + 1];
+                else
+                    g_logPath = DefaultLogPath();
+            }
+            LocalFree(argv);
+        }
+    }
 
     if (cmdLine && wcsstr(cmdLine, L"--quit")) {
         if (HWND w = FindWindowW(L"TrimFlowTrayWnd", nullptr)) PostMessageW(w, WM_CLOSE, 0, 0);
